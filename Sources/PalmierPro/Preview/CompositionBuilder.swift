@@ -16,11 +16,13 @@ struct CompositionResult {
     let composition: AVMutableComposition
     let audioMix: AVMutableAudioMix
     let videoComposition: AVVideoComposition
+    let videoCompositionConfiguration: AVVideoComposition.Configuration
     let trackMappings: [TrackMapping]
     let clipNaturalSizes: [String: CGSize]
     let clipTransforms: [String: CGAffineTransform]
     let offlineMediaRefs: Set<String>
     let unprocessableMediaRefs: Set<String>
+    let luts: [String: CubeLUT]
 }
 
 /// Builds an AVFoundation composition from a Timeline.
@@ -51,6 +53,8 @@ enum CompositionBuilder {
         var unprocessableMediaRefs: Set<String> = []
 
         for (trackIdx, track) in timeline.tracks.enumerated() {
+            // Adjustment layers carry no media; the custom compositor applies them.
+            guard track.type != .adjustment else { continue }
             // Text renders via CATextLayer overlay (preview) + animation tool (export) — never as composition tracks.
             let sortedClips = track.clips
                 .sorted { $0.startFrame < $1.startFrame }
@@ -215,25 +219,55 @@ enum CompositionBuilder {
             }
         }
 
-        let (audioMix, videoComposition) = buildVisuals(
+        let luts = prebakeLUTs(timeline: timeline, resolveURL: resolveURL)
+
+        let (audioMix, vcConfiguration) = visualConfiguration(
             timeline: timeline,
             trackMappings: trackMappings,
             clipNaturalSizes: clipNaturalSizes,
             clipTransforms: clipTransforms,
             compositionDuration: composition.duration,
-            renderSize: renderSize
+            renderSize: renderSize,
+            luts: luts
         )
+        let videoComposition = AVVideoComposition(configuration: vcConfiguration)
 
         return CompositionResult(
             composition: composition,
             audioMix: audioMix,
             videoComposition: videoComposition,
+            videoCompositionConfiguration: vcConfiguration,
             trackMappings: trackMappings,
             clipNaturalSizes: clipNaturalSizes,
             clipTransforms: clipTransforms,
             offlineMediaRefs: offlineMediaRefs,
-            unprocessableMediaRefs: unprocessableMediaRefs
+            unprocessableMediaRefs: unprocessableMediaRefs,
+            luts: luts
         )
+    }
+
+    /// Resolve + parse every `.cube` referenced by an adjustment layer, once.
+    private static func prebakeLUTs(
+        timeline: Timeline,
+        resolveURL: @Sendable (String) -> URL?
+    ) -> [String: CubeLUT] {
+        var luts: [String: CubeLUT] = [:]
+        for track in timeline.tracks {
+            for clip in track.clips {
+                guard let grade = clip.colorGrade, grade.hasLUTEffect,
+                      let ref = grade.lutRef, luts[ref] == nil else { continue }
+                // LUTs may be a manifest asset id or an absolute file path.
+                guard let url = resolveURL(ref)
+                    ?? (FileManager.default.fileExists(atPath: ref) ? URL(fileURLWithPath: ref) : nil)
+                else { continue }
+                if let cube = try? CubeLUT.parse(contentsOf: url) {
+                    luts[ref] = cube
+                } else {
+                    Log.preview.error("failed to parse LUT \(ref)")
+                }
+            }
+        }
+        return luts
     }
 
     private enum LoadOutcome {
@@ -374,15 +408,41 @@ enum CompositionBuilder {
         )
     }
 
-    /// Rebuild only visual properties (transforms, opacity, volume)
+    /// Rebuild only visual properties (transforms, opacity, volume).
     static func buildVisuals(
         timeline: Timeline,
         trackMappings: [TrackMapping],
         clipNaturalSizes: [String: CGSize] = [:],
         clipTransforms: [String: CGAffineTransform] = [:],
         compositionDuration: CMTime,
-        renderSize: CGSize
+        renderSize: CGSize,
+        luts: [String: CubeLUT] = [:]
     ) -> (audioMix: AVMutableAudioMix, videoComposition: AVVideoComposition) {
+        let (audioMix, config) = visualConfiguration(
+            timeline: timeline,
+            trackMappings: trackMappings,
+            clipNaturalSizes: clipNaturalSizes,
+            clipTransforms: clipTransforms,
+            compositionDuration: compositionDuration,
+            renderSize: renderSize,
+            luts: luts
+        )
+        return (audioMix, AVVideoComposition(configuration: config))
+    }
+
+    /// Build the audio mix and the video-composition **configuration**. Returning
+    /// the configuration (instead of a built `AVVideoComposition`) lets render
+    /// paths attach an `animationTool` and rebuild without the deprecated
+    /// `AVMutableVideoComposition`.
+    static func visualConfiguration(
+        timeline: Timeline,
+        trackMappings: [TrackMapping],
+        clipNaturalSizes: [String: CGSize] = [:],
+        clipTransforms: [String: CGAffineTransform] = [:],
+        compositionDuration: CMTime,
+        renderSize: CGSize,
+        luts: [String: CubeLUT] = [:]
+    ) -> (audioMix: AVMutableAudioMix, configuration: AVVideoComposition.Configuration) {
         let timescale = CMTimeScale(timeline.fps)
 
         let audioMix = AVMutableAudioMix()
@@ -403,6 +463,31 @@ enum CompositionBuilder {
                 prevEndFrame = clip.startFrame + clip.durationFrames
             }
             return params
+        }
+
+        let timeRange = CMTimeRange(start: .zero, duration: compositionDuration)
+
+        var vcConfig = AVVideoComposition.Configuration()
+        vcConfig.renderSize = renderSize
+        vcConfig.frameDuration = CMTime(value: 1, timescale: timescale)
+        vcConfig.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2
+        vcConfig.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
+        vcConfig.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
+
+        // Colour grades / chroma keys need per-source access during compositing →
+        // route through the custom compositor. Otherwise keep the built-in path.
+        if let colorInstruction = colorCompositionInstruction(
+            timeRange: timeRange,
+            timeline: timeline,
+            trackMappings: trackMappings,
+            clipNaturalSizes: clipNaturalSizes,
+            clipTransforms: clipTransforms,
+            renderSize: renderSize,
+            luts: luts
+        ) {
+            vcConfig.customVideoCompositorClass = ColorVideoCompositor.self
+            vcConfig.instructions = [colorInstruction]
+            return (audioMix, vcConfig)
         }
 
         let layerInstructions: [AVVideoCompositionLayerInstruction] = trackMappings.filter { $0.isVideo }.map { mapping in
@@ -448,19 +533,95 @@ enum CompositionBuilder {
         }
 
         var instrConfig = AVVideoCompositionInstruction.Configuration()
-        instrConfig.timeRange = CMTimeRange(start: .zero, duration: compositionDuration)
+        instrConfig.timeRange = timeRange
         instrConfig.layerInstructions = layerInstructions
-        let instruction = AVVideoCompositionInstruction(configuration: instrConfig)
+        vcConfig.instructions = [AVVideoCompositionInstruction(configuration: instrConfig)]
 
-        var vcConfig = AVVideoComposition.Configuration()
-        vcConfig.renderSize = renderSize
-        vcConfig.frameDuration = CMTime(value: 1, timescale: timescale)
-        vcConfig.instructions = [instruction]
-        vcConfig.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2
-        vcConfig.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
-        vcConfig.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
+        return (audioMix, vcConfig)
+    }
 
-        return (audioMix, AVVideoComposition(configuration: vcConfig))
+    /// True when any clip needs Core Image compositing (grade, chroma key, or a
+    /// non-normal blend mode), i.e. the custom compositor will be used. The Core
+    /// Animation text tool can't coexist with it, so callers (export) two-pass.
+    static func needsColorCompositor(_ timeline: Timeline) -> Bool {
+        // Only count effects the custom compositor actually renders: visible tracks,
+        // and (for chroma/blend) non-text source clips. Mirrors colorCompositionInstruction,
+        // so we don't activate the compositor — and force a two-pass export — for nothing.
+        for track in timeline.tracks where !track.hidden {
+            if track.type == .adjustment {
+                if track.clips.contains(where: { $0.colorGrade?.hasEffect == true }) { return true }
+            } else {
+                for clip in track.clips where clip.mediaType != .text {
+                    if clip.chromaKey?.isActive == true { return true }
+                    if clip.colorGrade?.hasEffect == true { return true }
+                    if (clip.blendMode ?? .normal) != .normal { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    /// Build the custom-compositor instruction when any clip carries a colour grade
+    /// or an active chroma key; returns nil to keep the built-in compositor.
+    private static func colorCompositionInstruction(
+        timeRange: CMTimeRange,
+        timeline: Timeline,
+        trackMappings: [TrackMapping],
+        clipNaturalSizes: [String: CGSize],
+        clipTransforms: [String: CGAffineTransform],
+        renderSize: CGSize,
+        luts: [String: CubeLUT]
+    ) -> ColorCompositionInstruction? {
+        guard needsColorCompositor(timeline) else { return nil }
+
+        var videoMappingByIndex: [Int: TrackMapping] = [:]
+        for mapping in trackMappings where mapping.isVideo {
+            if case .timeline(let idx, _) = mapping.kind { videoMappingByIndex[idx] = mapping }
+        }
+
+        var layers: [ColorCompositionInstruction.Layer] = []
+        for (idx, track) in timeline.tracks.enumerated() {
+            if track.type == .adjustment {
+                guard !track.hidden else { continue }
+                let clips = track.clips.filter { $0.colorGrade != nil }
+                if !clips.isEmpty { layers.append(.adjustment(clips: clips)) }
+                continue
+            }
+            guard track.type != .audio, !track.hidden,
+                  let mapping = videoMappingByIndex[idx],
+                  case .timeline(_, let clipIds) = mapping.kind else { continue }
+
+            var renderClips: [ColorCompositionInstruction.RenderClip] = []
+            var prevEndFrame = Int.min
+            for clip in track.clips.sorted(by: { $0.startFrame < $1.startFrame }) where clip.mediaType != .text {
+                if let clipIds, !clipIds.contains(clip.id) { continue }
+                guard clip.durationFrames > 0, clip.startFrame >= prevEndFrame else { continue }
+                renderClips.append(.init(
+                    clip: clip,
+                    natSize: clipNaturalSizes[clip.id] ?? mapping.naturalSize,
+                    preferredTransform: clipTransforms[clip.id] ?? .identity
+                ))
+                prevEndFrame = clip.endFrame
+            }
+            if !renderClips.isEmpty {
+                layers.append(.source(trackID: mapping.compositionTrack.trackID, clips: renderClips))
+            }
+        }
+
+        if let bg = trackMappings.first(where: {
+            if case .blackBackground = $0.kind { return true } else { return false }
+        }) {
+            layers.append(.background(trackID: bg.compositionTrack.trackID))
+        }
+
+        guard !layers.isEmpty else { return nil }
+        return ColorCompositionInstruction(
+            timeRange: timeRange,
+            fps: timeline.fps,
+            renderSize: renderSize,
+            layers: layers,
+            luts: luts
+        )
     }
 
     /// Smooth-curve subdivision count for non-linear keyframe segments.
